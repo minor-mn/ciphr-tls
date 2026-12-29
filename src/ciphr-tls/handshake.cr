@@ -1,48 +1,15 @@
 require "crypto/subtle"
 require "random/secure"
 require "./key_share"
-require "./record_layer"
+require "./transport"
 require "./verifier"
 
 module Ciphr::TLS
-  # Puts the handshake messages together from records.
-  #
-  # :nodoc:
-  class MessageBuffer
-    # The largest messages have certificates.
-    MAX_SIZE = 256 * 1024
-
-    @bytes = Bytes.empty
-
-    def <<(bytes : Bytes) : self
-      @bytes = @bytes.empty? ? bytes : Slice.join({@bytes, bytes})
-      self
-    end
-
-    # Whether there is no part of a message left. Must be so when the key changes.
-    def empty? : Bool
-      @bytes.empty?
-    end
-
-    # Takes the next message with its header, if it is complete.
-    def shift? : Bytes?
-      return if @bytes.size < 4
-      size = 4 + Reader.new(@bytes[1, 3]).uint24
-      raise Error.new("message too long") if size > MAX_SIZE
-      return if @bytes.size < size
-      message = @bytes[0, size]
-      @bytes += size
-      message
-    end
-  end
-
-  # The handshake (RFC 8446, section 4), up to the keys for application data.
+  # The handshake of a client (RFC 8446, section 4), up to the keys for
+  # application data.
   #
   # :nodoc:
   class Handshake
-    # The random number of a ServerHello that is a HelloRetryRequest
-    private RETRY = "cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c".hexbytes
-
     private TLS12 = 0x0303_u16
     private TLS13 = 0x0304_u16
 
@@ -51,21 +18,33 @@ module Ciphr::TLS
     getter! group : Group
     getter! certificate : Certificate
 
+    # For `KeySchedule.export`
+    getter exporter_secret = Bytes.empty
+
+    # The transport parameters of the server, only in QUIC.
+    getter peer_parameters = Bytes.empty
+
     @keys = KeyShare.new
     @transcript = Transcript.new
     @random : Bytes = Random::Secure.random_bytes(32)
-    # Not empty, so that middleboxes take it for TLS 1.2
-    @session : Bytes = Random::Secure.random_bytes(32)
+    @session : Bytes
     @suites : Array(CipherSuite) = CipherSuite.supported
     @shares = [Group::X25519MLKEM768, Group::X25519]
     @retried = false
 
     # Raises `ArgumentError` for invalid names in *protocols*.
-    def initialize(@records : RecordLayer, @messages : MessageBuffer, @host : Host,
-                   @roots : TrustStore, @protocols : Array(String))
+    #
+    # *parameters* are the transport parameters to send in QUIC. *untrusted*
+    # decides about a certificate that the *roots* do not vouch for, or that is
+    # for another host: whether to go on with it. It gets the reason, too.
+    def initialize(@io : Transport, @host : Host, @roots : TrustStore, @protocols : Array(String),
+                   @parameters : Bytes = Bytes.empty,
+                   @untrusted : Proc(Certificate, CertificateError, Bool) = ->(_certificate : Certificate, _error : CertificateError) { false })
       @protocols.each do |name|
         raise ArgumentError.new("invalid protocol name: #{name.inspect}") unless 1 <= name.bytesize <= 255
       end
+      # Not empty over TCP, so that middleboxes take it for TLS 1.2
+      @session = @io.quic? ? Bytes.empty : Random::Secure.random_bytes(32)
     end
 
     def run : Nil
@@ -78,8 +57,8 @@ module Ciphr::TLS
       schedule.advance(shared_secret(extensions))
       client_secret = schedule.derive("c hs traffic", @transcript.hash)
       server_secret = schedule.derive("s hs traffic", @transcript.hash)
-      change_read_keys(server_secret)
-      @records.start_encryption(TrafficKeys.new(suite, client_secret), change_cipher_spec: !@retried)
+      change_read_keys(Level::Handshake, server_secret)
+      @io.write_secret(Level::Handshake, suite, client_secret)
 
       read_encrypted_extensions
       request = read_certificates
@@ -89,18 +68,19 @@ module Ciphr::TLS
       # The keys for application data do not depend on the messages below.
       schedule.advance
       client_application = schedule.derive("c ap traffic", @transcript.hash)
-      change_read_keys(schedule.derive("s ap traffic", @transcript.hash))
+      @exporter_secret = schedule.derive("exp master", @transcript.hash)
+      change_read_keys(Level::Application, schedule.derive("s ap traffic", @transcript.hash))
 
       send_empty_certificate(request) if request
       send(Writer.message(MessageType::Finished, &.bytes(schedule.finished(client_secret, @transcript.hash))))
-      @records.write_keys = TrafficKeys.new(suite, client_application)
-      @records.flush
-      @records.handshake = false
+      @io.write_secret(Level::Application, suite, client_application)
+      @io.flush
+      @io.finish
     end
 
     private def send(message : Bytes) : Nil
       @transcript << message
-      @records.write(ContentType::Handshake, message)
+      @io.write(message)
     end
 
     private def send_client_hello(cookie : Bytes? = nil) : Nil
@@ -112,7 +92,7 @@ module Ciphr::TLS
         hello.vector8 { hello.uint8(0) } # no compression
         hello.vector16 { write_extensions(hello, cookie) }
       end)
-      @records.flush
+      @io.flush
     end
 
     private def write_extensions(hello : Writer, cookie : Bytes?) : Nil
@@ -139,6 +119,7 @@ module Ciphr::TLS
       if cookie
         hello.extension(Extension::Cookie) { hello.vector16 { hello.bytes(cookie) } }
       end
+      hello.extension(Extension::QUICTransportParameters) { hello.bytes(@parameters) } if @io.quic?
       hello.extension(Extension::KeyShare) do
         hello.vector16 do
           @shares.each do |group|
@@ -154,7 +135,7 @@ module Ciphr::TLS
     private def read_server_hello : Hash(UInt16, Bytes)?
       message = read_message(MessageType::ServerHello)
       # The key changes after it.
-      raise unexpected("data after ServerHello") unless @messages.empty?
+      raise unexpected("data after ServerHello") unless @io.empty?
 
       Reader.read(message + 4) do |hello|
         version = hello.uint16
@@ -207,7 +188,7 @@ module Ciphr::TLS
         @shares = [group]
       end
 
-      @records.write_change_cipher_spec
+      @io.retry
       send_client_hello(cookie.try { |bytes| Reader.read(bytes, &.vector16) })
     end
 
@@ -232,6 +213,7 @@ module Ciphr::TLS
       allowed = [Extension::SupportedGroups]
       allowed << Extension::ServerName if @host.name
       allowed << Extension::ALPN unless @protocols.empty?
+      allowed << Extension::QUICTransportParameters if @io.quic?
       allow(extensions, allowed)
 
       unless extensions.fetch(Extension::ServerName.value, Bytes.empty).empty?
@@ -242,6 +224,17 @@ module Ciphr::TLS
         raise Error.new("the server selected another protocol") unless @protocols.includes?(name)
         @protocol = name
       end
+      read_parameters(extensions) if @io.quic?
+    end
+
+    # QUIC needs a protocol and the parameters (RFC 9001, sections 8.1 and 8.2).
+    private def read_parameters(extensions : Hash(UInt16, Bytes)) : Nil
+      raise Error.new("the server selected no protocol", Alert::NoApplicationProtocol) unless @protocol
+      unless extensions.has_key?(Extension::QUICTransportParameters.value)
+        raise Error.new("no transport parameters from the server", Alert::MissingExtension)
+      end
+      @peer_parameters = extensions[Extension::QUICTransportParameters.value]
+      @io.parameters(@peer_parameters)
     end
 
     # Reads and verifies the certificates. Returns the context of a
@@ -274,7 +267,11 @@ module Ciphr::TLS
       end
       raise Error.new("no certificate from the server", Alert::DecodeError) if certificates.empty?
 
-      Verifier.new(@roots, @host, Time.utc).verify(certificates)
+      begin
+        Verifier.new(@roots, @host, Time.utc).verify(certificates)
+      rescue error : CertificateError
+        raise error unless @untrusted.call(certificates.first, error)
+      end
       @certificate = certificates.first
       context
     end
@@ -312,9 +309,9 @@ module Ciphr::TLS
       end)
     end
 
-    private def change_read_keys(secret : Bytes) : Nil
-      raise unexpected("data before a key change") unless @messages.empty?
-      @records.read_keys = TrafficKeys.new(suite, secret)
+    private def change_read_keys(level : Level, secret : Bytes) : Nil
+      raise unexpected("data before a key change") unless @io.empty?
+      @io.read_secret(level, suite, secret)
     end
 
     private def read_message(type : MessageType) : Bytes
@@ -326,18 +323,7 @@ module Ciphr::TLS
     end
 
     private def read_message : Bytes
-      loop do
-        if message = @messages.shift?
-          return message
-        end
-
-        type, content = @records.read(!@messages.empty?) || raise Error.new("connection closed during the handshake", nil)
-        case type
-        when .handshake? then @messages << content
-        when .alert?     then TLS.check_alert(content)
-        else                  raise unexpected("application data during the handshake")
-        end
-      end
+      @io.read
     end
 
     # Raises if there are other extensions than *types*.
@@ -352,16 +338,5 @@ module Ciphr::TLS
     private def unexpected(message : String) : Error
       Error.new("unexpected #{message}", Alert::UnexpectedMessage)
     end
-  end
-
-  # Raises for the content of an alert record, except for a warning that has no
-  # effect.
-  #
-  # :nodoc:
-  def self.check_alert(content : Bytes) : Nil
-    raise Error.new("malformed alert", Alert::DecodeError) unless content.size == 2
-    alert = Alert.from_value?(content[1])
-    return if alert.try(&.user_canceled?)
-    raise Error.new("the server ended the connection: #{(alert || content[1]).to_s.underscore.tr("_", " ")}", nil)
   end
 end

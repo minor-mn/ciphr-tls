@@ -28,6 +28,31 @@ module Ciphr::TLS
     def initialize(@bytes : Bytes)
     end
 
+    # Encodes an element with *tag* that has *contents* one after the other.
+    def self.encode(tag : UInt8, *contents : Bytes) : Bytes
+      size = contents.sum(&.size)
+      io = IO::Memory.new(size + 6)
+      io.write_byte(tag)
+      if size < 0x80
+        io.write_byte(size.to_u8)
+      else
+        count = size < 0x100 ? 1 : size < 0x1_0000 ? 2 : size < 0x100_0000 ? 3 : 4
+        io.write_byte(0x80_u8 | count)
+        count.times { |i| io.write_byte((size >> (8 * (count - 1 - i))).to_u8!) }
+      end
+      contents.each { |content| io.write(content) }
+      io.to_slice
+    end
+
+    # Encodes the big-endian number *value*, which is not negative.
+    def self.encode_integer(value : Bytes) : Bytes
+      while value.size > 1 && value[0] == 0
+        value += 1
+      end
+      return encode(INTEGER, Bytes[0]) if value.empty?
+      value[0] >= 0x80 ? encode(INTEGER, Bytes[0], value) : encode(INTEGER, value)
+    end
+
     # Reads *bytes*, which must be a single element with *tag*, and yields its
     # content, which must be read to the end.
     def self.read(bytes : Bytes, tag : UInt8 = SEQUENCE, &)
