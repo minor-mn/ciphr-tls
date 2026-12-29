@@ -49,7 +49,24 @@ module Ciphr::TLS
       raise invalid
     end
 
-    private def check_size(share : Bytes, size : Int32) : Nil
+    # Answers the *share* of a client for *group*: returns what to send and the
+    # shared secret.
+    def self.respond(group : Group, share : Bytes) : {Bytes, Bytes}
+      keys = new
+      case group
+      in Group::X25519MLKEM768
+        keys.check_size(share, MLKEM768::PUBLIC_KEY_SIZE + X25519::KEY_SIZE)
+        ciphertext, secret = MLKEM768::PublicKey.new(share[0, MLKEM768::PUBLIC_KEY_SIZE]).encapsulate
+        {Slice.join({ciphertext, keys.public(Group::X25519)}),
+         Slice.join({secret, keys.secret(Group::X25519, share + MLKEM768::PUBLIC_KEY_SIZE)})}
+      in Group::X25519, Group::SECP256R1
+        {keys.public(group), keys.secret(group, share)}
+      end
+    rescue MLKEM768::InvalidPublicKey
+      raise Error.new("invalid key share")
+    end
+
+    protected def check_size(share : Bytes, size : Int32) : Nil
       raise invalid unless share.size == size
     end
 

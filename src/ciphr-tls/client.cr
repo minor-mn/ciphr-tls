@@ -29,6 +29,8 @@ module Ciphr::TLS
     getter? closed = false
 
     @messages = MessageBuffer.new
+    @suite : CipherSuite
+    @exporter_secret : Bytes
     @pending = Bytes.empty
     @ended = false
     @failed = false
@@ -51,7 +53,8 @@ module Ciphr::TLS
       # Records are sent as a whole. Waiting for more would only delay them.
       @io.as?(TCPSocket).try(&.tcp_nodelay=(true))
       begin
-        handshake = Handshake.new(@records, @messages, Host.new(host), roots || TrustStore.system, alpn.to_a)
+        transport = RecordTransport.new(@records, @messages)
+        handshake = Handshake.new(transport, Host.new(host), roots || TrustStore.system, alpn.to_a)
         begin
           handshake.run
         rescue error
@@ -67,6 +70,15 @@ module Ciphr::TLS
       @certificate = handshake.certificate
       @cipher = handshake.suite.to_s
       @key_exchange = handshake.group.to_s
+      @suite = handshake.suite
+      @exporter_secret = handshake.exporter_secret
+    end
+
+    # Returns *size* bytes that only this connection has, and that are the same
+    # on both sides (RFC 8446, section 7.5). The server must use the same
+    # *label* and *context*.
+    def export(label : String, context : Bytes = Bytes.empty, size : Int32 = 32) : Bytes
+      KeySchedule.export(@suite.algorithm, @exporter_secret, label, context, size)
     end
 
     # Does not show the content.

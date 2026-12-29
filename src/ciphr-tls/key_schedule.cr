@@ -5,27 +5,32 @@ require "ciphr/hkdf"
 require "./wire"
 
 module Ciphr::TLS
-  # :nodoc:
   enum CipherSuite : UInt16
     TLS_AES_128_GCM_SHA256       = 0x1301
     TLS_AES_256_GCM_SHA384       = 0x1302
     TLS_CHACHA20_POLY1305_SHA256 = 0x1303
 
     # Those that this CPU can use, the preferred first.
+    #
+    # :nodoc:
     def self.supported : Array(CipherSuite)
       return [TLS_CHACHA20_POLY1305_SHA256] unless AES128GCM.supported?
       [TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256]
     end
 
     # The hash for the key schedule.
+    #
+    # :nodoc:
     def algorithm : Algorithm
       tls_aes_256_gcm_sha384? ? Algorithm::SHA384 : Algorithm::SHA256
     end
 
+    # :nodoc:
     def key_size : Int32
       tls_aes_128_gcm_sha256? ? 16 : 32
     end
 
+    # :nodoc:
     def cipher(key : Bytes) : AESGCM | ChaCha20Poly1305
       case self
       in TLS_AES_128_GCM_SHA256       then AES128GCM.new(key)
@@ -49,6 +54,14 @@ module Ciphr::TLS
         writer.vector8 { writer.bytes(context) }
       end
       HKDF.expand(algorithm, secret, info, size)
+    end
+
+    # Derives a secret for another protocol from the *secret* of the exporter
+    # (RFC 8446, section 7.5), `size` bytes of it.
+    def self.export(algorithm : Algorithm, secret : Bytes, label : String, context : Bytes, size : Int32) : Bytes
+      empty = algorithm.new_digest.final
+      derived = expand_label(algorithm, secret, label, empty, empty.size)
+      expand_label(algorithm, derived, "exporter", algorithm.new_digest.update(context).final, size)
     end
 
     def initialize(@algorithm : Algorithm)

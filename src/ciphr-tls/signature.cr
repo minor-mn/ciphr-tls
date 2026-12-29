@@ -106,6 +106,13 @@ module Ciphr::TLS
       end
     end
 
+    # Encodes an ECDSA signature r || s as the DER sequence that TLS and
+    # certificates have.
+    def self.encode_ecdsa(signature : Bytes) : Bytes
+      size = signature.size // 2
+      DER.encode(DER::SEQUENCE, DER.encode_integer(signature[0, size]), DER.encode_integer(signature[size, size]))
+    end
+
     # Decodes a DER SubjectPublicKeyInfo.
     def self.key(info : Bytes) : PublicKey
       DER.read(info) do |der|

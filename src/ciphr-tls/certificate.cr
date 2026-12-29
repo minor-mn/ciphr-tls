@@ -1,4 +1,5 @@
 require "base64"
+require "ciphr/p256/private_key"
 require "./der"
 require "./host"
 require "./signature"
@@ -86,6 +87,63 @@ module Ciphr::TLS
       rescue Base64::Error
         raise CertificateError.new("malformed PEM")
       end
+    end
+
+    # Makes a certificate for *names*, host names or IP addresses, that *key*
+    # has signed itself, as DER.
+    #
+    # The same arguments always give the same certificate, so that a client can
+    # remember it. It is for a server, and it is also its own authority.
+    def self.self_signed(key : P256::PrivateKey, names : Array(String),
+                         not_before : Time = Time.utc(2024, 1, 1),
+                         not_after : Time = Time.utc(9999, 12, 31, 23, 59, 59)) : Bytes
+      raise ArgumentError.new("no name") if names.empty?
+      names.each do |name|
+        raise ArgumentError.new("invalid name: #{name.inspect}") unless name.ascii_only? && 1 <= name.bytesize <= 253
+      end
+
+      sequence = ->(parts : Array(Bytes)) { DER.encode(DER::SEQUENCE, Slice.join(parts)) }
+      oid = ->(hex : String) { DER.encode(DER::OID, hex.hexbytes) }
+      time = ->(value : Time) do
+        value.year < 2050 ? DER.encode(DER::UTC_TIME, value.to_s("%y%m%d%H%M%SZ").to_slice) : DER.encode(DER::GENERALIZED_TIME, value.to_s("%Y%m%d%H%M%SZ").to_slice)
+      end
+      extension = ->(type : String, critical : Bool, value : Bytes) do
+        sequence.call([oid.call(type), critical ? Bytes[DER::BOOLEAN, 1, 0xff] : Bytes.empty, DER.encode(DER::OCTET_STRING, value)])
+      end
+
+      # ecdsa-with-SHA256
+      algorithm = sequence.call([oid.call("2a8648ce3d040302")])
+      # commonName, a UTF8String
+      name = sequence.call([DER.encode(0x31_u8, sequence.call([oid.call("550403"), DER.encode(0x0c_u8, names.first.to_slice)]))])
+      public_key = key.public_key
+      body = sequence.call([
+        DER.encode(DER.constructed(0), DER.encode_integer(Bytes[2])), # version 3
+        DER.encode_integer(Bytes[1]),                                 # serial number
+        algorithm,
+        name,
+        sequence.call([time.call(not_before.to_utc), time.call(not_after.to_utc)]),
+        name,
+        sequence.call([
+          # id-ecPublicKey, prime256v1
+          sequence.call([oid.call("2a8648ce3d0201"), oid.call("2a8648ce3d030107")]),
+          DER.encode(DER::BIT_STRING, Bytes[0, 4], public_key.x, public_key.y),
+        ]),
+        DER.encode(DER.constructed(3), sequence.call([
+          # basicConstraints: an authority
+          extension.call("551d13", true, sequence.call([Bytes[DER::BOOLEAN, 1, 0xff]])),
+          # keyUsage: digitalSignature and keyCertSign
+          extension.call("551d0f", true, DER.encode(DER::BIT_STRING, Bytes[2, 0x84])),
+          # extKeyUsage: serverAuth
+          extension.call("551d25", false, sequence.call([oid.call("2b06010505070301")])),
+          # subjectAltName: iPAddress or dNSName
+          extension.call("551d11", false, sequence.call(names.map do |text|
+            address = Host.address?(text)
+            address ? DER.encode(DER.primitive(7), address) : DER.encode(DER.primitive(2), text.to_slice)
+          end)),
+        ])),
+      ])
+      signature = Signature.encode_ecdsa(key.sign(body))
+      sequence.call([body, algorithm, DER.encode(DER::BIT_STRING, Bytes[0], signature)])
     end
 
     # Reads a DER certificate. Raises `CertificateError` if it is malformed.

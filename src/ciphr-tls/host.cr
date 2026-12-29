@@ -47,7 +47,8 @@ module Ciphr::TLS
       end
     end
 
-    protected def self.address?(text : String) : Bytes?
+    # The 4 or 16 bytes of an IP address, or `nil` if *text* is none.
+    def self.address?(text : String) : Bytes?
       if fields = Socket::IPAddress.parse_v4_fields?(text)
         Bytes.new(4) { |i| fields[i] }
       elsif fields = Socket::IPAddress.parse_v6_fields?(text)
