@@ -11,10 +11,10 @@ private CHAIN  = [SERVER.der, ROOT.der]
 private alias TLS = Ciphr::TLS
 
 # Runs the handshake of a server over *io*, and returns it with its records.
-private def accept(io : IO, protocols = [] of String, groups = TLS::Group.values)
+private def accept(io : IO, protocols = [] of String, groups = TLS::Group.values, chain = CHAIN, key : TLS::PrivateKey = SERVER.key)
   records = TLS::RecordLayer.new(io)
   transport = TLS::RecordTransport.new(records, TLS::MessageBuffer.new)
-  handshake = TLS::ServerHandshake.new(transport, CHAIN, SERVER.key, protocols, groups: groups)
+  handshake = TLS::ServerHandshake.new(transport, chain, key, protocols, groups: groups)
   begin
     handshake.run
   rescue error : TLS::Error
@@ -22,6 +22,28 @@ private def accept(io : IO, protocols = [] of String, groups = TLS::Group.values
     raise error
   end
   {handshake, records}
+end
+
+# A certificate of *issuer* for a new P-384 key, with that key.
+private def p384_server(issuer : Certificates::Issued) : {Bytes, Ciphr::P384::PrivateKey}
+  key = Ciphr::P384::PrivateKey.generate
+  public_key = key.public_key
+  algorithm = Certificates.sequence(Certificates.oid("2a8648ce3d040302"))
+  names = [HOST] of String | Bytes
+  body = Certificates.sequence(
+    Certificates.element(0xa0, Bytes[2, 1, 2]),
+    Certificates.element(0x02, Bytes[3]),
+    algorithm,
+    Certificates.name(issuer.name),
+    Certificates.sequence(Certificates.time(Time.utc - 1.day), Certificates.time(Time.utc + 1.day)),
+    Certificates.name("server"),
+    Certificates.sequence(
+      Certificates.sequence(Certificates.oid("2a8648ce3d0201"), Certificates.oid("2b81040022")),
+      Certificates.element(0x03, Bytes[0, 4], public_key.x, public_key.y)),
+    Certificates.element(0xa3, Certificates.sequence(
+      Certificates.alternative_names(names), Certificates.key_usage(0x80), Certificates.purpose(Certificates::SERVER_AUTH))))
+  signature = Certificates.signature(issuer.key.sign(body))
+  {Certificates.sequence(body, algorithm, Certificates.element(0x03, Bytes[0], signature)), key}
 end
 
 # Yields both ends of a connection, the server end in another fiber, and
@@ -92,6 +114,98 @@ describe Ciphr::TLS::ServerHandshake do
       client = TLS::Client.new(io, HOST, roots: ROOTS)
       client.key_exchange.should eq("SECP256R1")
       client.read_string(5).should eq("hello")
+    end
+    error.should be_nil
+  end
+
+  it "exchanges keys with P-384" do
+    server = ->(io : IO) do
+      handshake, records = accept(io, groups: [TLS::Group::SECP384R1])
+      handshake.group.should eq(TLS::Group::SECP384R1)
+      records.write(TLS::ContentType::ApplicationData, "hello".to_slice)
+      records.flush
+    end
+    error = serve(server) do |io|
+      client = TLS::Client.new(io, HOST, roots: ROOTS)
+      client.key_exchange.should eq("SECP384R1")
+      client.read_string(5).should eq("hello")
+    end
+    error.should be_nil
+
+    # It is the last choice of a server.
+    TLS::Group.values.last.should eq(TLS::Group::SECP384R1)
+  end
+
+  it "rejects invalid keys of P-384" do
+    keys = TLS::KeyShare.new
+    valid = keys.public(TLS::Group::SECP384R1)
+    valid.size.should eq(97)
+    TLS::KeyShare.respond(TLS::Group::SECP384R1, valid)[1].size.should eq(48)
+    share, secret = TLS::KeyShare.respond(TLS::Group::SECP384R1, valid)
+    keys.secret(TLS::Group::SECP384R1, share).should eq(secret)
+
+    compressed = valid.dup.tap { |bytes| bytes[0] = 2 }
+    off_curve = valid.dup.tap { |bytes| bytes[96] ^= 1 }
+    [valid[0, 96], Slice.join({valid, Bytes[0]}), compressed, off_curve, Bytes.new(97).tap { |bytes| bytes[0] = 4 }, Bytes.empty].each do |invalid|
+      expect_raises(TLS::Error, "invalid key share") { TLS::KeyShare.respond(TLS::Group::SECP384R1, invalid) }
+      expect_raises(TLS::Error, "invalid key share") { keys.secret(TLS::Group::SECP384R1, invalid) }
+    end
+  end
+
+  it "has a certificate with a P-384 key" do
+    der, key = p384_server(ROOT)
+    exported = Bytes.empty
+    server = ->(io : IO) do
+      handshake, records = accept(io, chain: [der, ROOT.der], key: key)
+      exported = export(handshake)
+      records.write(TLS::ContentType::ApplicationData, "hello".to_slice)
+      records.flush
+    end
+    error = serve(server) do |io|
+      client = TLS::Client.new(io, HOST, roots: ROOTS)
+      client.certificate.to_slice.should eq(der)
+      client.certificate.public_key.should be_a(Ciphr::P384::PublicKey)
+      client.read_string(5).should eq("hello")
+      client.export("EXPORTER-test", Bytes[1, 2]).should eq(exported)
+    end
+    error.should be_nil
+
+    # With the key of another certificate, the client notices.
+    server = ->(io : IO) { accept(io, chain: [der, ROOT.der], key: Ciphr::P384::PrivateKey.generate) }
+    serve(server) do |io|
+      expect_raises(TLS::Error, "does not have the key of its certificate") { TLS::Client.new(io, HOST, roots: ROOTS) }
+    end
+    # Also with a key of the other curve
+    server = ->(io : IO) { accept(io, chain: [der, ROOT.der], key: SERVER.key) }
+    serve(server) do |io|
+      expect_raises(TLS::Error, "does not have the key of its certificate") { TLS::Client.new(io, HOST, roots: ROOTS) }
+    end
+  end
+
+  it "serves OpenSSL with P-384" do
+    der, key = p384_server(ROOT)
+    server = ->(io : IO) do
+      handshake, records = accept(io, groups: [TLS::Group::SECP384R1], chain: [der, ROOT.der], key: key)
+      handshake.group.should eq(TLS::Group::SECP384R1)
+      _, content = records.read.not_nil!
+      records.write(TLS::ContentType::ApplicationData, content)
+      records.flush
+      records.close(TLS::Alert::CloseNotify)
+    end
+    error = serve(server) do |io|
+      file = File.tempname("ciphr-tls-root", ".pem")
+      File.write(file, "-----BEGIN CERTIFICATE-----\n#{Base64.encode(ROOT.der)}-----END CERTIFICATE-----\n")
+      begin
+        context = OpenSSL::SSL::Context::Client.new
+        context.ca_certificates = file
+        client = OpenSSL::SSL::Socket::Client.new(io, context, hostname: HOST)
+        client.tls_version.should eq("TLSv1.3")
+        client << "ping"
+        client.flush
+        client.read_string(4).should eq("ping")
+      ensure
+        File.delete?(file)
+      end
     end
     error.should be_nil
   end

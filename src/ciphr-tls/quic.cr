@@ -134,11 +134,11 @@ module Ciphr::TLS
     end
 
     # For a server. *chain* has its certificate first, as DER, and *key* is the
-    # private key of that. *protocols* are those to select from, at least one.
+    # private key of that, P-256 or P-384. *protocols* are those to select from, at least one.
     #
     # Raises `ArgumentError` without a certificate, and if a protocol is not a
     # valid name.
-    def self.server(chain : Array(Bytes), key : P256::PrivateKey, protocols : Array(String), parameters : Bytes) : QUICHandshake
+    def self.server(chain : Array(Bytes), key : PrivateKey, protocols : Array(String), parameters : Bytes) : QUICHandshake
       raise ArgumentError.new("no protocol") if protocols.empty?
       new { |pipe| ServerHandshake.new(pipe, chain, key, protocols, parameters) }
     end

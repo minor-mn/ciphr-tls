@@ -35,8 +35,19 @@ module Ciphr::TLS
       raise CertificateError.new("the key of the certificate is not for signatures") unless leaf.key_usage?(DIGITAL_SIGNATURE)
 
       return if @roots.find(leaf.subject).includes?(leaf)
+      return verify_entry(leaf) if leaf.mtc?
       return if chain?([leaf], certificates[1..])
       raise @failure || CertificateError.new("the certificate is not from a trusted authority", Alert::UnknownCA)
+    end
+
+    # A Merkle Tree Certificate has no chain: its authority is known, with the
+    # landmark that it is from.
+    private def verify_entry(leaf : Certificate) : Nil
+      authorities = @roots.authorities(leaf.issuer)
+      if authorities.empty?
+        raise CertificateError.new("the certificate is not from a trusted authority", Alert::UnknownCA)
+      end
+      authorities.first.verify(leaf, @time)
     end
 
     # Whether the last certificate of *chain* leads to a trusted one.

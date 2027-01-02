@@ -71,6 +71,11 @@ module Ciphr::TLS
       raise malformed unless empty?
     end
 
+    # What has not been read.
+    def rest : Bytes
+      @bytes
+    end
+
     # Returns the tag of the next element.
     def tag? : UInt8?
       @bytes[0]?

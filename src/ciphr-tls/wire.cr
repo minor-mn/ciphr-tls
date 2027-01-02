@@ -31,6 +31,9 @@ module Ciphr::TLS
 
     # RFC 9001, section 8.2
     QUICTransportParameters = 57
+
+    # draft-ietf-tls-trust-anchor-ids-08, section 5.1
+    TrustAnchors = 51764
   end
 
   # Decodes the data types of RFC 8446, section 3. Raises `Error` at the end of

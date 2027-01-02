@@ -225,7 +225,7 @@ describe Ciphr::TLS::Client do
         test_server(->(server : TestServer) { server.retry_group = 0x0017_u16; server.retry_twice = true; nil }) { }
       end
       # Already offered, unknown
-      {0x001d_u16, 0x0018_u16}.each do |group|
+      {0x001d_u16, 0x0019_u16}.each do |group|
         expect_raises(Ciphr::TLS::Error, "invalid group") do
           test_server(->(server : TestServer) { server.retry_group = group; nil }) { }
         end
