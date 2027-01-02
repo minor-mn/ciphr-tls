@@ -24,6 +24,9 @@ class TestServer
   # Extensions to send in EncryptedExtensions
   property extensions = {} of UInt16 => Bytes
 
+  # Extensions to send with the first certificate
+  property certificate_extensions = {} of UInt16 => Bytes
+
   # What it has received
   getter client_hellos = [] of Bytes
   getter client_messages = [] of Bytes
@@ -78,7 +81,18 @@ class TestServer
     end
     send(MessageType::Certificate) do |io|
       io.vector8 { }
-      io.vector24 { @certificates.each { |der| io.vector24 { io.bytes(der) }; io.vector16 { } } }
+      io.vector24 do
+        @certificates.each_with_index do |der, index|
+          io.vector24 { io.bytes(der) }
+          io.vector16 do
+            next unless index == 0
+            certificate_extensions.each do |type, data|
+              io.uint16(type)
+              io.vector16 { io.bytes(data) }
+            end
+          end
+        end
+      end
     end
     signed = "#{" " * 64}TLS 1.3, server CertificateVerify\0".to_slice
     signature = Certificates.signature(@key.sign(Slice.join({signed, @transcript.hash})))

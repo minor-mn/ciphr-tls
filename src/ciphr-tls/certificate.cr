@@ -2,6 +2,7 @@ require "base64"
 require "ciphr/p256/private_key"
 require "./der"
 require "./host"
+require "./mtc"
 require "./signature"
 
 module Ciphr::TLS
@@ -59,8 +60,25 @@ module Ciphr::TLS
 
     @signed : Bytes
     @algorithm : Bytes
-    @signature : Bytes
-    @key_info : Bytes
+
+    # The public key of the owner with its algorithm, as DER
+    # (SubjectPublicKeyInfo).
+    getter key_info : Bytes
+
+    # What is in the place of the signature.
+    #
+    # :nodoc:
+    getter signature : Bytes
+
+    # The content of the serial number.
+    #
+    # :nodoc:
+    getter serial : Bytes
+
+    # What is before and after the serial number, the algorithm of the
+    # signature and the key.
+    @before_key : Bytes
+    @after_key : Bytes
 
     # The first critical extension that is not supported.
     #
@@ -159,14 +177,19 @@ module Ciphr::TLS
       certificate.finish
 
       body = DER.new(DER.new(@signed).content(DER::SEQUENCE))
-      version = body.tag? == DER.constructed(0) ? body.read(DER.constructed(0), &.small_integer) : 0
+      version_bytes = body.tag? == DER.constructed(0) ? body.raw(DER.constructed(0)) : Bytes.empty
+      version = version_bytes.empty? ? 0 : DER.read(version_bytes, DER.constructed(0), &.small_integer)
       raise CertificateError.new("unknown certificate version") unless 0 <= version <= 2
-      body.content(DER::INTEGER) # serial number
+      @serial = body.content(DER::INTEGER)
       raise CertificateError.new("inconsistent signature algorithm") unless body.raw == @algorithm
       @issuer = body.raw
-      @not_before, @not_after = body.read { |validity| {validity.time, validity.time} }
+      validity = body.raw
+      @not_before, @not_after = DER.read(validity) { |times| {times.time, times.time} }
       @subject = body.raw
       @key_info = body.raw
+      # Only a Merkle Tree Certificate needs it.
+      @before_key = mtc? ? Slice.join({version_bytes, @issuer, validity, @subject}) : Bytes.empty
+      @after_key = body.rest
 
       body.content?(DER.primitive(1))
       body.content?(DER.primitive(2))
@@ -181,6 +204,24 @@ module Ciphr::TLS
     # :nodoc:
     def signed_by?(other : Certificate) : Bool
       Signature.verify(other.public_key, @algorithm, @signed, @signature)
+    end
+
+    # Whether it is a Merkle Tree Certificate: it has a proof that it is in a
+    # log in the place of a signature.
+    def mtc? : Bool
+      @algorithm == MTC::ALGORITHM
+    end
+
+    # The hash of its entry in a log that has *extensions*, a list with its
+    # size (draft-ietf-plants-merkle-tree-certs-09, section 7.2). The entry is
+    # what is signed but for the serial number and the algorithm of the
+    # signature, and with the hash of the key in the place of the key.
+    #
+    # :nodoc:
+    def entry_hash(extensions : Bytes) : Bytes
+      algorithm = DER.read(@key_info) { |info| info.raw.tap { info.content(DER::BIT_STRING) } }
+      MTC.hash(Bytes[0], extensions, Bytes[0, 1], @before_key, algorithm,
+        Bytes[DER::OCTET_STRING, MTC::HASH_SIZE], MTC.hash(@key_info), @after_key)
     end
 
     # Whether the key may be used for bit *index* of the key usage.

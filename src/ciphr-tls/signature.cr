@@ -1,6 +1,8 @@
 require "ciphr/algorithm"
 require "ciphr/ed25519/public_key"
+require "ciphr/p256/private_key"
 require "ciphr/p256/public_key"
+require "ciphr/p384/private_key"
 require "ciphr/p384/public_key"
 require "ciphr/rsa/public_key"
 require "./der"
@@ -8,6 +10,9 @@ require "./der"
 module Ciphr::TLS
   # :nodoc:
   alias PublicKey = RSA::PublicKey | P256::PublicKey | P384::PublicKey | Ed25519::PublicKey
+
+  # The keys that a server can have for its certificate.
+  alias PrivateKey = P256::PrivateKey | P384::PrivateKey
 
   # Signature algorithms, with their numbers in TLS (RFC 8446, section 4.2.3).
   #

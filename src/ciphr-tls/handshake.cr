@@ -32,6 +32,13 @@ module Ciphr::TLS
     @shares = [Group::X25519MLKEM768, Group::X25519]
     @retried = false
 
+    # The landmarks of Merkle Tree Certificates that are known, to tell the
+    # server.
+    @anchors : Array(Bytes)
+
+    # One time for all that depends on it.
+    @time : Time = Time.utc
+
     # Raises `ArgumentError` for invalid names in *protocols*.
     #
     # *parameters* are the transport parameters to send in QUIC. *untrusted*
@@ -45,6 +52,7 @@ module Ciphr::TLS
       end
       # Not empty over TCP, so that middleboxes take it for TLS 1.2
       @session = @io.quic? ? Bytes.empty : Random::Secure.random_bytes(32)
+      @anchors = @roots.trust_anchors(@time)
     end
 
     def run : Nil
@@ -114,6 +122,11 @@ module Ciphr::TLS
       unless @protocols.empty?
         hello.extension(Extension::ALPN) do
           hello.vector16 { @protocols.each { |name| hello.vector8 { hello.bytes(name.to_slice) } } }
+        end
+      end
+      unless @anchors.empty?
+        hello.extension(Extension::TrustAnchors) do
+          hello.vector16 { @anchors.each { |anchor| hello.vector8 { hello.bytes(anchor) } } }
         end
       end
       if cookie
@@ -214,10 +227,15 @@ module Ciphr::TLS
       allowed << Extension::ServerName if @host.name
       allowed << Extension::ALPN unless @protocols.empty?
       allowed << Extension::QUICTransportParameters if @io.quic?
+      # Others that the server has certificates for: there is no other try.
+      allowed << Extension::TrustAnchors unless @anchors.empty?
       allow(extensions, allowed)
 
       unless extensions.fetch(Extension::ServerName.value, Bytes.empty).empty?
         raise Error.new("malformed server name extension", Alert::DecodeError)
+      end
+      if bytes = extensions[Extension::TrustAnchors.value]?
+        read_trust_anchors(bytes)
       end
       if bytes = extensions[Extension::ALPN.value]?
         name = Reader.read(bytes) { |alpn| Reader.read(alpn.vector16) { |list| String.new(list.vector8) } }
@@ -225,6 +243,22 @@ module Ciphr::TLS
         @protocol = name
       end
       read_parameters(extensions) if @io.quic?
+    end
+
+    # What the server has certificates for
+    # (draft-ietf-tls-trust-anchor-ids-08, section 5.1). It is not used, as
+    # there is no other try, but it must be a list that is not empty.
+    private def read_trust_anchors(bytes : Bytes) : Nil
+      Reader.read(bytes) do |reader|
+        Reader.read(reader.vector16) do |list|
+          raise Error.new("malformed trust anchors extension", Alert::DecodeError) if list.empty?
+          until list.empty?
+            unless 1 <= list.vector8.size <= 32
+              raise Error.new("malformed trust anchors extension", Alert::DecodeError)
+            end
+          end
+        end
+      end
     end
 
     # QUIC needs a protocol and the parameters (RFC 9001, sections 8.1 and 8.2).
@@ -255,7 +289,12 @@ module Ciphr::TLS
         Reader.read(reader.vector24) do |list|
           until list.empty?
             der = list.vector24
-            raise Error.new("unexpected extension of a certificate", Alert::UnsupportedExtension) unless list.extensions.empty?
+            extensions = list.extensions
+            # The first one may be for what the server was told.
+            if certificates.empty? && !@anchors.empty? && extensions[Extension::TrustAnchors.value]?.try(&.empty?)
+              extensions.delete(Extension::TrustAnchors.value)
+            end
+            raise Error.new("unexpected extension of a certificate", Alert::UnsupportedExtension) unless extensions.empty?
             begin
               certificates << Certificate.new(der)
             rescue error : CertificateError
@@ -268,7 +307,7 @@ module Ciphr::TLS
       raise Error.new("no certificate from the server", Alert::DecodeError) if certificates.empty?
 
       begin
-        Verifier.new(@roots, @host, Time.utc).verify(certificates)
+        Verifier.new(@roots, @host, @time).verify(certificates)
       rescue error : CertificateError
         raise error unless @untrusted.call(certificates.first, error)
       end

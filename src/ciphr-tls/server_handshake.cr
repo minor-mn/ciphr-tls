@@ -37,15 +37,20 @@ module Ciphr::TLS
 
     @transcript = Transcript.new
 
+    # How the key of the certificate signs: each curve has one way.
+    private def scheme : SignatureScheme
+      @key.is_a?(P256::PrivateKey) ? SignatureScheme::ECDSA_P256_SHA256 : SignatureScheme::ECDSA_P384_SHA384
+    end
+
     # *chain* has the certificate of the server first, as DER, and *key* is its
-    # private key. *protocols* are those to select from, the preferred first: a
+    # private key, P-256 or P-384. *protocols* are those to select from, the preferred first: a
     # client that offers only others is refused. *parameters* are the transport
     # parameters to send in QUIC. *groups* are the key exchanges to accept, the
     # preferred first.
     #
     # Raises `ArgumentError` without a certificate and for invalid names in
     # *protocols*.
-    def initialize(@io : Transport, @chain : Array(Bytes), @key : P256::PrivateKey, @protocols : Array(String),
+    def initialize(@io : Transport, @chain : Array(Bytes), @key : PrivateKey, @protocols : Array(String),
                    @parameters : Bytes = Bytes.empty, @groups : Array(Group) = Group.values)
       raise ArgumentError.new("no certificate") if @chain.empty?
       raise ArgumentError.new("no group") if @groups.empty?
@@ -131,7 +136,7 @@ module Ciphr::TLS
         end
 
         schemes = Reader.read(required(extensions, Extension::SignatureAlgorithms)) { |list| numbers(list.vector16) }
-        unless schemes.includes?(SignatureScheme::ECDSA_P256_SHA256.value)
+        unless schemes.includes?(scheme.value)
           raise Error.new("the client does not support the signatures of this server", Alert::HandshakeFailure)
         end
 
@@ -289,7 +294,7 @@ module Ciphr::TLS
       signature = Signature.encode_ecdsa(@key.sign(signed.to_slice))
 
       send(Writer.message(MessageType::CertificateVerify) do |writer|
-        writer.uint16(SignatureScheme::ECDSA_P256_SHA256)
+        writer.uint16(scheme)
         writer.vector16 { writer.bytes(signature) }
       end)
     end
